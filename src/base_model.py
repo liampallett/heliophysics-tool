@@ -38,7 +38,7 @@ class Record:
     start_time: datetime
     end_time: datetime
     observation_type: ObservationType
-    observable: str
+    observable: list[str]
     data_link: str
     raw_header: dict[str, Any]
 

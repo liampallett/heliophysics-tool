@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from base_model import ObservationType, Record
+from scrapers import iris
 from scrapers.iris import _to_record
 
 FIXTURE = Path(__file__).parent / "fixtures" / "iris_sample.json"
@@ -86,3 +87,100 @@ def test_data_link(record):
 
 def test_raw_header_is_whole_event(record):
     assert record.raw_header == _event_by_key(7786861)
+
+
+# --- fetching, splitting and harvesting (no network) -------------------------
+
+
+T0 = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict):
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        pass
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class _FakeClient:
+    def __init__(self, payload: dict):
+        self.payload = payload
+        self.params = None
+
+    def get(self, url, params=None, **kwargs):
+        self.params = params
+        return _FakeResponse(self.payload)
+
+
+def test_fetch_window_returns_events_and_sends_query():
+    client = _FakeClient({"Events": [{"a": 1}], "Correlations": [], "Error": ""})
+    events = iris._fetch_window(client, T0, T0 + timedelta(days=1))
+    assert events == [{"a": 1}]
+    assert client.params["cmd"] == "search-events-corr"
+    assert client.params["startTime"] == "2026-01-01T00:00"
+    assert client.params["stopTime"] == "2026-01-02T00:00"
+
+
+def test_fetch_window_raises_on_hcr_error():
+    client = _FakeClient({"Events": [], "Correlations": [], "Error": "bad query"})
+    with pytest.raises(iris.HCRError, match="bad query"):
+        iris._fetch_window(client, T0, T0 + timedelta(days=1))
+
+
+def test_windows_cover_span_and_clip_last():
+    windows = list(iris._windows(T0, T0 + timedelta(days=10), timedelta(days=7)))
+    assert windows == [
+        (T0, T0 + timedelta(days=7)),
+        (T0 + timedelta(days=7), T0 + timedelta(days=10)),
+    ]
+
+
+def test_fetch_complete_splits_full_window(monkeypatch):
+    calls = []
+
+    def fake_fetch(client, start, stop):
+        calls.append((start, stop))
+        return [{}] * (iris.EVENT_LIMIT if len(calls) == 1 else 10)
+
+    monkeypatch.setattr(iris, "_fetch_window", fake_fetch)
+    stop = T0 + timedelta(days=2)
+    events = iris._fetch_complete(None, T0, stop)
+
+    mid = T0 + timedelta(days=1)
+    assert calls == [(T0, stop), (T0, mid), (mid, stop)]
+    assert len(events) == 20
+
+
+def test_fetch_complete_stops_at_floor(monkeypatch, capsys):
+    calls = []
+
+    def always_full(client, start, stop):
+        calls.append((start, stop))
+        return [{}] * iris.EVENT_LIMIT
+
+    monkeypatch.setattr(iris, "_fetch_window", always_full)
+    events = iris._fetch_complete(None, T0, T0 + iris.MIN_WINDOW)
+
+    assert len(calls) == 1
+    assert len(events) == iris.EVENT_LIMIT
+    assert "may be incomplete" in capsys.readouterr().out
+
+
+def test_harvest_deduplicates_across_windows(monkeypatch):
+    event = _event_by_key(7786861)
+    calls = []
+
+    def same_event_every_time(client, start, stop):
+        calls.append((start, stop))
+        return [event]
+
+    monkeypatch.setattr(iris, "_fetch_window", same_event_every_time)
+    records = iris.IrisScraper().harvest(datetime.now(UTC) - timedelta(days=21))
+
+    assert len(calls) >= 3
+    assert len(records) == 1
+    assert records[0].source_observation_id == event["eventId"]

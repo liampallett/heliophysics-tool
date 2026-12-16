@@ -1,10 +1,14 @@
-from datetime import UTC, datetime
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from base_model import FOV, ObservationType, PointingCoords, Record
+from base_model import FOV, ObservationType, PointingCoords, Record, Scraper
 
 HCR_URL = "https://www.lmsal.com/hek/hcr"
+EVENT_LIMIT = 400
+MIN_WINDOW = timedelta(minutes=1)
+WINDOW_STEP = timedelta(days=7)
 
 
 class HCRError(Exception):
@@ -47,3 +51,48 @@ def _to_record(event: dict) -> Record:
         data_link=event["parentUrl"],
         raw_header=event,
     )
+
+
+def _windows(
+    start: datetime, stop: datetime, step: timedelta
+) -> Iterator[tuple[datetime, datetime]]:
+    cur = start
+    while cur < stop:
+        yield cur, min(cur + step, stop)
+        cur += step
+
+
+def _fetch_complete(
+    client: httpx.Client, start: datetime, stop: datetime
+) -> list[dict]:
+    items = _fetch_window(client, start, stop)
+    if len(items) < EVENT_LIMIT:
+        return items
+    if stop - start <= MIN_WINDOW:
+        print(f"Window {start} through {stop} may be incomplete")
+        return items
+    mid = start + (stop - start) / 2
+    return _fetch_complete(client, start, mid) + _fetch_complete(client, mid, stop)
+
+
+class IrisScraper(Scraper):
+    name = "iris"
+
+    def harvest(self, since: datetime) -> list[Record]:
+        by_id: dict[str, Record] = {}
+        until = datetime.now(UTC)
+
+        with httpx.Client(timeout=30) as client:
+            for start, stop in _windows(since, until, WINDOW_STEP):
+                events = _fetch_complete(client, start, stop)
+                records = [_to_record(event) for event in events]
+                by_id.update(
+                    {record.source_observation_id: record for record in records}
+                )
+
+        return list(by_id.values())
+
+
+if __name__ == "__main__":
+    records = IrisScraper().harvest(datetime.now(UTC) - timedelta(days=1))
+    print(f"{len(records)} records")
