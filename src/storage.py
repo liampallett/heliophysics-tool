@@ -1,3 +1,10 @@
+"""Local index of observations, stored through SQLAlchemy Core.
+
+This is the only module that talks to the database. Everything else goes
+through its functions, so the backend can move from SQLite to Postgres by
+changing the connection URL.
+"""
+
 from pathlib import Path
 
 from sqlalchemy import (
@@ -39,6 +46,18 @@ OBSERVATIONS_TABLE = Table(
 
 
 def init_db(url: str) -> Engine:
+    """Connect to a database and create any missing tables.
+
+    Safe to call repeatedly: existing tables are left untouched, including
+    their schema.
+
+    Args:
+        url: SQLAlchemy connection URL, e.g. ``"sqlite:///data/observations.db"``
+            or ``"sqlite://"`` for an in-memory database.
+
+    Returns:
+        An engine connected to the database.
+    """
     engine = create_engine(url)
     METADATA.create_all(engine)
     return engine

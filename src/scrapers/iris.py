@@ -1,3 +1,10 @@
+"""Scraper for IRIS observations from LMSAL's Heliophysics Coverage Registry.
+
+The HCR caps full searches at 400 results and has no paging, so the
+harvest walks the time range in fixed windows and recursively splits any
+window that comes back full.
+"""
+
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
@@ -16,6 +23,20 @@ class HCRError(Exception):
 
 
 def _fetch_window(client: httpx.Client, start: datetime, stop: datetime) -> list[dict]:
+    """Run one HCR search for IRIS observations overlapping a time window.
+
+    Args:
+        client: Open HTTP client to send the request with.
+        start: Start of the window, in UTC. Sent to the minute.
+        stop: End of the window, in UTC. Sent to the minute.
+
+    Returns:
+        The raw event dicts from the response's ``Events`` list.
+
+    Raises:
+        httpx.HTTPStatusError: If the server returns a 4xx or 5xx status.
+        HCRError: If the response body reports an error.
+    """
     resp = client.get(
         HCR_URL,
         params={
@@ -36,6 +57,18 @@ def _fetch_window(client: httpx.Client, start: datetime, stop: datetime) -> list
 
 
 def _to_record(event: dict) -> Record:
+    """Convert one raw HCR event into a validated Record.
+
+    Args:
+        event: A single event dict from the HCR response.
+
+    Returns:
+        The normalised record, with the whole event kept as its raw header.
+
+    Raises:
+        KeyError: If a required field is missing from the event.
+        ValueError: If the mapped values fail Record validation.
+    """
     return Record(
         source="iris",
         source_observation_id=event["eventId"],
@@ -56,6 +89,16 @@ def _to_record(event: dict) -> Record:
 def _windows(
     start: datetime, stop: datetime, step: timedelta
 ) -> Iterator[tuple[datetime, datetime]]:
+    """Split a time range into consecutive windows.
+
+    Args:
+        start: Start of the range.
+        stop: End of the range.
+        step: Length of each window. The last window is clipped to ``stop``.
+
+    Yields:
+        ``(window_start, window_stop)`` pairs covering the whole range.
+    """
     cur = start
     while cur < stop:
         yield cur, min(cur + step, stop)
@@ -65,6 +108,21 @@ def _windows(
 def _fetch_complete(
     client: httpx.Client, start: datetime, stop: datetime
 ) -> list[dict]:
+    """Fetch every event in a window, splitting it if the result cap is hit.
+
+    A window returning ``EVENT_LIMIT`` events may be truncated, so it is
+    halved and each half fetched recursively. Splitting stops at
+    ``MIN_WINDOW``, the smallest window the minute-precision query can
+    express, with a warning that results may be incomplete.
+
+    Args:
+        client: Open HTTP client to send requests with.
+        start: Start of the window, in UTC.
+        stop: End of the window, in UTC.
+
+    Returns:
+        Raw event dicts. Events spanning a split point can appear twice.
+    """
     items = _fetch_window(client, start, stop)
     if len(items) < EVENT_LIMIT:
         return items
@@ -76,9 +134,19 @@ def _fetch_complete(
 
 
 class IrisScraper(Scraper):
+    """Harvests IRIS observations from the HCR."""
+
     name = "iris"
 
     def harvest(self, since: datetime) -> list[Record]:
+        """Fetch every IRIS observation from ``since`` until now.
+
+        Args:
+            since: Earliest time to harvest from, as a UTC datetime.
+
+        Returns:
+            Validated records, de-duplicated on ``source_observation_id``.
+        """
         by_id: dict[str, Record] = {}
         until = datetime.now(UTC)
 
