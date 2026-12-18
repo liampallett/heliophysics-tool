@@ -1,9 +1,14 @@
-from datetime import UTC, datetime
+import json
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from sqlalchemy import insert, inspect, select
 
-from storage import OBSERVATIONS_TABLE, init_db
+from base_model import ObservationType, PointingCoords, Record
+from scrapers.iris import _to_record
+from storage import OBSERVATIONS_TABLE, init_db, search, upsert_records
 
 EXPECTED_COLUMNS = {
     # name: nullable
@@ -126,3 +131,124 @@ def test_sqlite_returns_naive_datetimes(engine):
 
     assert stored.start_time.tzinfo is None
     assert stored.start_time == datetime(2015, 12, 2, 7, 6, 33)
+
+
+# --- upsert, search and round trip -------------------------------------------
+
+FIXTURE = Path(__file__).parent / "fixtures" / "iris_sample.json"
+IRIS_RECORDS = [_to_record(e) for e in json.loads(FIXTURE.read_text())["Events"]]
+DAY_START = datetime(2015, 12, 2, tzinfo=UTC)
+DAY_END = datetime(2015, 12, 3, tzinfo=UTC)
+
+
+def _count(engine) -> int:
+    with engine.connect() as conn:
+        return len(conn.execute(select(OBSERVATIONS_TABLE)).all())
+
+
+def test_upsert_empty_list_writes_nothing(engine):
+    assert upsert_records(engine, []) == 0
+    assert _count(engine) == 0
+
+
+def test_upsert_returns_count(engine):
+    assert upsert_records(engine, IRIS_RECORDS) == 12
+
+
+def test_round_trip_iris_fixture(engine):
+    upsert_records(engine, IRIS_RECORDS)
+    found = search(engine, DAY_START, DAY_END)
+
+    expected = sorted(IRIS_RECORDS, key=lambda r: r.start_time)
+    assert found == expected
+
+
+def test_reharvest_creates_no_duplicates(engine):
+    upsert_records(engine, IRIS_RECORDS)
+    upsert_records(engine, IRIS_RECORDS)
+    assert _count(engine) == 12
+
+
+def test_reharvest_updates_changed_values(engine):
+    original = IRIS_RECORDS[0]
+    upsert_records(engine, [original])
+    corrected = replace(original, data_link="https://example.com/corrected")
+    upsert_records(engine, [corrected])
+
+    (found,) = search(engine, original.start_time, original.end_time)
+    assert found.data_link == "https://example.com/corrected"
+
+
+def test_returned_times_are_utc(engine):
+    upsert_records(engine, IRIS_RECORDS)
+    for record in search(engine, DAY_START, DAY_END):
+        assert record.start_time.utcoffset() == timedelta(0)
+        assert record.end_time.utcoffset() == timedelta(0)
+
+
+def test_search_finds_partial_overlap(engine):
+    # event 7786861 runs 07:06:33 to 07:58:04
+    upsert_records(engine, IRIS_RECORDS)
+    found = search(
+        engine,
+        datetime(2015, 12, 2, 7, 30, tzinfo=UTC),
+        datetime(2015, 12, 2, 8, 0, tzinfo=UTC),
+    )
+    keys = {r.raw_header["eventKey"] for r in found}
+    assert 7786861 in keys
+
+
+def test_search_excludes_non_overlapping(engine):
+    upsert_records(engine, IRIS_RECORDS)
+    found = search(
+        engine,
+        datetime(2015, 12, 5, tzinfo=UTC),
+        datetime(2015, 12, 6, tzinfo=UTC),
+    )
+    assert found == []
+
+
+def test_search_results_ordered_by_start(engine):
+    upsert_records(engine, IRIS_RECORDS)
+    starts = [r.start_time for r in search(engine, DAY_START, DAY_END)]
+    assert starts == sorted(starts)
+
+
+def test_source_filter(engine):
+    upsert_records(engine, IRIS_RECORDS)
+    assert search(engine, DAY_START, DAY_END, sources=["kpf"]) == []
+    assert len(search(engine, DAY_START, DAY_END, sources=["iris"])) == 12
+
+
+def test_full_disk_record_round_trips(engine):
+    record = Record(
+        source="chrotel",
+        source_observation_id="chrotel-1",
+        instrument="CHROTEL",
+        start_time=DAY_START,
+        end_time=DAY_START + timedelta(minutes=1),
+        observation_type=ObservationType.FULL_DISK,
+        observable=["H-alpha"],
+        data_link="https://example.com/chrotel/1",
+        raw_header={},
+    )
+    upsert_records(engine, [record])
+    assert search(engine, DAY_START, DAY_END) == [record]
+
+
+def test_pointed_record_without_fov_round_trips(engine):
+    record = Record(
+        source="test",
+        source_observation_id="pointed-no-fov",
+        instrument="TEST",
+        start_time=DAY_START,
+        end_time=DAY_START + timedelta(minutes=1),
+        observation_type=ObservationType.POINTED,
+        observable=["X"],
+        data_link="https://example.com/1",
+        raw_header={},
+        pointing_coords=PointingCoords(100.0, -50.0),
+        fov=None,
+    )
+    upsert_records(engine, [record])
+    assert search(engine, DAY_START, DAY_END) == [record]
