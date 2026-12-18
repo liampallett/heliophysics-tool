@@ -80,6 +80,8 @@ class Record:
         pointing_coords: Centre of the field of view. Required for pointed
             observations and forbidden for all others.
         fov: Size of the observed region, where the source provides it.
+        is_calibration: Whether the observation was taken for instrument
+            calibration rather than science. Defaults to ``False``.
 
     Raises:
         ValueError: If any validation rule fails. The message is prefixed
@@ -98,6 +100,7 @@ class Record:
 
     pointing_coords: PointingCoords | None = None
     fov: FOV | None = None
+    is_calibration: bool = False
 
     def _raise_validation_error(self, message: str) -> None:
         """Raise a ValueError prefixed with this record's source and ID.

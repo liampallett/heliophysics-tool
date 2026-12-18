@@ -158,3 +158,7 @@ def test_scraper_with_harvest_can_be_instantiated():
             return []
 
     assert StubScraper().harvest(START) == []
+
+
+def test_is_calibration_defaults_to_false(pointed_record):
+    assert pointed_record.is_calibration is False

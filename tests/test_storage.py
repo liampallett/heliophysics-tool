@@ -25,6 +25,7 @@ EXPECTED_COLUMNS = {
     "observable": False,
     "data_link": False,
     "raw_header": False,
+    "is_calibration": False,
 }
 
 
@@ -48,6 +49,7 @@ def _row(**overrides) -> dict:
         "observable": ["Mg II k 2796", "C II 1335"],
         "data_link": "https://example.com/obs/1",
         "raw_header": {"eventKey": 7786861, "nested": {"a": [1, 2]}},
+        "is_calibration": False,
     }
     row.update(overrides)
     return row
@@ -252,3 +254,34 @@ def test_pointed_record_without_fov_round_trips(engine):
     )
     upsert_records(engine, [record])
     assert search(engine, DAY_START, DAY_END) == [record]
+
+
+# --- calibration flag ---------------------------------------------------------
+
+
+def test_calibration_flag_round_trips(engine):
+    upsert_records(engine, [replace(IRIS_RECORDS[0], is_calibration=True)])
+    with engine.connect() as conn:
+        stored = conn.execute(select(OBSERVATIONS_TABLE)).one()
+    assert stored.is_calibration is True
+
+
+def test_search_excludes_calibrations_by_default(engine):
+    calibration = replace(IRIS_RECORDS[0], is_calibration=True)
+    upsert_records(engine, [calibration, *IRIS_RECORDS[1:]])
+
+    found = search(engine, DAY_START, DAY_END)
+    ids = {r.source_observation_id for r in found}
+
+    assert calibration.source_observation_id not in ids
+    assert len(found) == 11
+
+
+def test_search_can_include_calibrations(engine):
+    calibration = replace(IRIS_RECORDS[0], is_calibration=True)
+    upsert_records(engine, [calibration, *IRIS_RECORDS[1:]])
+
+    found = search(engine, DAY_START, DAY_END, include_calibration=True)
+
+    assert calibration in found
+    assert len(found) == 12

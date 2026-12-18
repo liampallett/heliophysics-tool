@@ -10,6 +10,7 @@ from pathlib import Path
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     Column,
     DateTime,
     Engine,
@@ -20,7 +21,6 @@ from sqlalchemy import (
     String,
     Table,
     create_engine,
-    inspect,
     select,
 )
 from sqlalchemy.dialects.sqlite import insert
@@ -45,6 +45,7 @@ OBSERVATIONS_TABLE = Table(
     Column("fov_width_arcsec", Float, nullable=True),
     Column("fov_height_arcsec", Float, nullable=True),
     Column("observable", JSON, nullable=False),
+    Column("is_calibration", Boolean, nullable=False),
     Column("data_link", String, nullable=False),
     Column("raw_header", JSON, nullable=False),
     PrimaryKeyConstraint("source", "source_observation_id"),
@@ -96,6 +97,7 @@ def _record_to_row(record: Record) -> dict:
         "fov_width_arcsec": fov.width_arcsec if fov else None,
         "fov_height_arcsec": fov.height_arcsec if fov else None,
         "observable": record.observable,
+        "is_calibration": record.is_calibration,
         "data_link": record.data_link,
         "raw_header": record.raw_header,
     }
@@ -132,6 +134,7 @@ def _row_to_record(row: RowMapping) -> Record:
         pointing_coords=pointing_coords,
         fov=fov,
         observable=row["observable"],
+        is_calibration=row["is_calibration"],
         data_link=row["data_link"],
         raw_header=row["raw_header"],
     )
@@ -172,18 +175,24 @@ def upsert_records(engine: Engine, records: list[Record]) -> int:
 
 
 def search(
-    engine: Engine, start: datetime, end: datetime, sources: list[str] | None = None
+    engine: Engine,
+    start: datetime,
+    end: datetime,
+    sources: list[str] | None = None,
+    include_calibration: bool = False,
 ) -> list[Record]:
     """Find every observation that overlaps a time range.
 
     An observation matches if it starts before ``end`` and ends after
     ``start``, so ones that begin earlier or run later are included.
+    Calibration observations are excluded unless asked for.
 
     Args:
         engine: Engine connected to the database.
         start: Start of the search range, as a UTC datetime.
         end: End of the search range, as a UTC datetime.
         sources: Only return records from these sources. ``None`` means all.
+        include_calibration: Also return observations flagged as calibration.
 
     Returns:
         Matching records, ordered by start time.
@@ -193,16 +202,10 @@ def search(
     )
     if sources is not None:
         query = query.where(OBSERVATIONS_TABLE.c.source.in_(sources))
+    if not include_calibration:
+        query = query.where(OBSERVATIONS_TABLE.c.is_calibration.is_(False))
     query = query.order_by(OBSERVATIONS_TABLE.c.start_time)
 
     with engine.connect() as conn:
         rows = conn.execute(query).mappings().all()
         return [_row_to_record(row) for row in rows]
-
-
-if __name__ == "__main__":
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    eng = init_db(f"sqlite:///{DB_PATH}")
-
-    print(f"{inspect(eng).get_table_names()}")
-    print(f"{inspect(eng).get_columns('observations')}")
