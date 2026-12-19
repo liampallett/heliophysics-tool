@@ -367,7 +367,9 @@ def test_harvest_skips_bad_event_and_keeps_good(monkeypatch, sleeps, caplog):
     good = _event_by_key(7786861)
     broken = {k: v for k, v in good.items() if k != "xCen"} | {"eventId": "broken-1"}
 
-    monkeypatch.setattr(iris, "_fetch_window", lambda client, start, stop: [broken, good])
+    monkeypatch.setattr(
+        iris, "_fetch_window", lambda client, start, stop: [broken, good]
+    )
     records = iris.IrisScraper().harvest(datetime.now(UTC) - timedelta(days=1))
 
     assert [r.source_observation_id for r in records] == [good["eventId"]]
